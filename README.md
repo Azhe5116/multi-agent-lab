@@ -6,7 +6,7 @@
 
 ## 快速试跑
 
-需要 Python 3.11+、[uv](https://docs.astral.sh/uv/) 和可在终端调用的 `ffmpeg`、`ffprobe`。FFmpeg 需包含 `libx264` 编码器和 `libvmaf` 滤镜，后者须支持 `psnr` 与 `float_ssim` 特征。项目仅使用 Python 标准库，`uv sync` 不会安装 FFmpeg。
+需要 Python 3.11+、[uv](https://docs.astral.sh/uv/) 和可在终端调用的 `ffmpeg`、`ffprobe`。FFmpeg 需包含 `libx264` 编码器、`siti`、`metadata` 和 `libvmaf` 滤镜，后者须支持 `psnr` 与 `float_ssim` 特征。项目仅使用 Python 标准库，`uv sync` 不会安装 FFmpeg。
 
 在仓库根目录执行以下 PowerShell 命令，生成 3 秒测试片，无需下载视频：
 
@@ -37,6 +37,7 @@ uv run python encode.py "D:\video\BasketballDrive_1920x1080_50.yuv" --width 1920
 | --- | --- |
 | `--kbps` | 必填，视频流平均码率上限，单位 kbps，正整数 |
 | `--min-fps` | 最低处理吞吐量，默认 0，即不限制 |
+| `--presets` | 可选，一个或多个 x264 标准预设，按给定顺序评测并去重；例如 `--presets slow medium slow` 实际依次评测 `slow`、`medium`。省略时保持 MAD 规则，选择两个候选 |
 | `--width`、`--height` | 仅 YUV，必填，宽高均为正偶数 |
 | `--fps` | 仅 YUV，必填，源视频帧率，必须大于 0 |
 | `--pix-fmt` | 仅 YUV，默认且仅支持 `yuv420p` |
@@ -50,6 +51,14 @@ YUV 单帧字节数为 `宽 × 高 × 3 / 2`。程序会检查文件大小是否
 2. **生成候选**：固定测试 `veryfast`。若 MAD ≥ 10，再试 `superfast`；否则试 `fast`。这是经验规则，并非全预设搜索。
 3. **实际编码**：使用 `libx264`、`zerolatency` 和 `yuv420p` 输出无音频 MP4。目标码率约为预算的 95%，为短片单遍编码预留余量。
 4. **筛选与排序**：用 FFprobe 读取实际视频流平均码率，将解码重建帧与参考帧对齐，计算 VMAF、PSNR-Y 和 SSIM-Y。仅在码率不超预算且吞吐量达标的候选中按 VMAF 排序。
+
+## SI / TI 内容分析
+
+编码前使用 FFmpeg `siti` 分析同一测试片段的第一路视频，保持原分辨率、原帧时序，不缩放、不抽帧。SI 反映空间细节，TI 反映相邻帧变化；当前仅记录指标，**不改变 MAD 或预设决策规则**。
+
+通过 `metadata=mode=print:file=-` 读取逐帧 `lavfi.siti.si` / `lavfi.siti.ti`，而非解析终端摘要。本机 FFmpeg 实测首帧 TI 为 0（没有前帧）；报告排除首帧 TI，SI 对全部 N 帧、TI 对 N−1 个相邻帧对分别计算算术平均值 `mean` 和最大值 `max`。只有一帧时 TI 的 mean/max 为 `null`。统计基于 FFmpeg 输出的小数精度（本机为两位小数），不宣称完整标准一致性，也不将 mean 与 max 混称为同一个序列指标。
+
+终端简洁打印 SI/TI、样本数和独立耗时。`report.json` 的 `content_analysis` 包含 `si` / `ti` 的 mean/max/samples、分析帧数 `frames`、原始首帧 TI `first_frame_ti`、分析范围、统计口径、精度与实现限制，以及独立 `analysis_s`（含进程启动、读取/解码、滤镜计算和解析，不含 MAD）。分析帧数须与编码帧数一致；此耗时不计入编码吞吐量。
 
 ## 实测示例
 
@@ -66,6 +75,6 @@ BasketballDrive，1920×1080、50 fps、前 100 帧，使用上面的 YUV 命令
 
 ## 后续计划
 
-- 增加 SI、TI 特征和多序列、多码率实验，对比固定预设与内容自适应规则。
+- 基于已记录的 SI、TI 特征开展多序列、多码率实验，对比固定预设与内容自适应规则。
 - 独立测量首帧和逐帧延迟，再使用 Optuna 搜索质量、码率和速度之间的折中方案。
 - 通过 LangGraph 编排分析、编码、评测和迭代决策，保留当前规则作为对照基线。
