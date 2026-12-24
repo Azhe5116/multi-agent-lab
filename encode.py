@@ -55,6 +55,40 @@ def motion(source, raw):
     return sum(abs(a - b) for a, b in zip(pixels, pixels[size:])) / (len(pixels) - size)
 
 
+def content_analysis(source):
+    start = time.perf_counter()
+    metadata = ffmpeg(*source, '-map', '0:v:0', '-an',
+                      '-vf', 'siti,metadata=mode=print:file=-',
+                      '-fps_mode', 'passthrough', '-f', 'null', '-').decode('utf-8')
+    frames = []
+    for line in metadata.splitlines():
+        if line.startswith('frame:'):
+            frames.append({})
+        elif line.startswith(('lavfi.siti.si=', 'lavfi.siti.ti=')):
+            key, value = line.split('=', 1)
+            if not frames or key in frames[-1]:
+                raise SystemExit('SI/TI metadata 帧结构异常。')
+            frames[-1][key] = float(value)
+    keys = {'lavfi.siti.si', 'lavfi.siti.ti'}
+    if not frames or any(set(frame) != keys or
+                         any(not math.isfinite(v) or v < 0 for v in frame.values())
+                         for frame in frames):
+        raise SystemExit('SI/TI metadata 缺失或数值无效，请检查 FFmpeg siti 支持。')
+    si = [frame['lavfi.siti.si'] for frame in frames]
+    # FFmpeg 首帧 TI 为占位值；仅统计有前帧的相邻帧对。
+    ti = [frame['lavfi.siti.ti'] for frame in frames[1:]]
+    return dict(method='FFmpeg siti', frames=len(frames),
+                si=dict(mean=sum(si) / len(si), max=max(si), samples=len(si)),
+                ti=dict(mean=sum(ti) / len(ti) if ti else None,
+                        max=max(ti) if ti else None, samples=len(ti)),
+                first_frame_ti=frames[0]['lavfi.siti.ti'],
+                scope='Same input segment as encoding; first video stream; native resolution and frame timing; no scaling or frame sampling',
+                statistics='SI: all frames; TI: consecutive frame pairs, first frame excluded; arithmetic mean and maximum of per-frame metadata',
+                precision='FFmpeg metadata decimal output (observed: 2 decimal places)',
+                conformance='FFmpeg siti implementation; full standards conformance not verified',
+                analysis_s=round(time.perf_counter() - start, 4))
+
+
 def evaluate(source, folder, preset, budget, min_fps):
     video = folder / f'{preset}.mp4'
     # 短片单遍编码可能超调，预留 5% 余量，最终仍以实测值判定。
@@ -98,25 +132,37 @@ def main():
     parser.add_argument('--fps', type=float, help='YUV 源帧率')
     parser.add_argument('--pix-fmt', choices=['yuv420p'], help='仅支持无填充 8 位 I420（默认）')
     parser.add_argument('--frames', type=int, help='YUV 测试帧数，指定后替代默认的 10 秒限制')
-    parser.add_argument('--kbps', type=int, required=True, help='视频平均码率上限，编码目标预留 5% 余量')
+    parser.add_argument('--kbps', type=int, required=True, help='视频平均码率上限，编码目标预留 5%% 余量')
     parser.add_argument('--min-fps', type=float, default=0, help='最低编码吞吐量，默认不限制')
+    parser.add_argument('--presets', nargs='+', choices=['ultrafast', 'superfast', 'veryfast', 'faster',
+                                                         'fast', 'medium', 'slow', 'slower', 'veryslow', 'placebo'],
+                        help='按给定顺序评测一个或多个 x264 预设（可重复项自动去重）；省略时按 MAD 选择两个候选')
     args = parser.parse_args()
     if not args.input.is_file() or args.kbps <= 0 or not math.isfinite(args.min_fps) or args.min_fps < 0:
         parser.error('请检查输入文件、正整数码率和非负 FPS。')
     source = args.input.resolve()
     options, raw = input_options(parser, args, source)
     change = motion(options, raw)
+    content = content_analysis(options)
     # 初始经验规则：帧差大时试更快的预设；始终保留 veryfast 作基线。
-    presets = ['veryfast', 'superfast' if change >= 10 else 'fast']
+    presets = list(dict.fromkeys(args.presets)) if args.presets else [
+        'veryfast', 'superfast' if change >= 10 else 'fast']
     root = Path(__file__).resolve().parent / 'runs'
     root.mkdir(exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix='x264-', dir=root))
     print(f'输入：{source.name}  |  x264 · zerolatency  |  运动 MAD：{change:.3f}')
+    for metric in ('si', 'ti'):
+        values = content[metric]
+        summary = f"mean {values['mean']:.2f} / max {values['max']:.2f}" if values['samples'] else 'N/A'
+        print(f"{metric.upper()}：{summary}  |  样本 {values['samples']}")
+    print(f"SI/TI：原分辨率、原帧时序；TI 排除首帧；独立分析 {content['analysis_s']:.4f} s")
     print(f'码率上限：{args.kbps} kbps  |  最低吞吐量：{args.min_fps:g} fps')
     results = []
     for preset in presets:
         print(f'正在编码与评测：{preset} ...', flush=True)
         row = evaluate(options, folder, preset, args.kbps, args.min_fps)
+        if row['frames'] != content['frames']:
+            raise SystemExit('SI/TI 分析帧数与编码帧数不一致，停止推荐。')
         if raw and row['frames'] != raw['frames']:
             raise SystemExit('输出帧数与指定 YUV 帧数不一致，停止推荐。')
         results.append(row)
@@ -125,7 +171,7 @@ def main():
     duration = raw['frames'] / raw['fps'] if raw else SECONDS
     report = dict(input=source.name, max_seconds=duration, raw_input=raw, encoder='libx264', tune='zerolatency',
                   budget_kbps=args.kbps, target_kbps=max(1, args.kbps * 95 // 100),
-                  min_fps=args.min_fps, motion_mad=round(change, 3),
+                  min_fps=args.min_fps, motion_mad=round(change, 3), content_analysis=content,
                   results=results, recommended=best['preset'] if best else None)
     (folder / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
     print(f"\n评测结果  |  {results[0]['frames']} 帧  |  {results[0]['seconds']:.3f} 秒")
