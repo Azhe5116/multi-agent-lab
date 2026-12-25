@@ -1,6 +1,6 @@
 # Video Coding Agent · 内容自适应视频编码实验
 
-给定一段 SDR 视频、平均码率上限和最低处理速度，哪个 x264 预设能保留更多画面细节？[命令行工具](encode.py) 会试编码两个候选方案，在满足约束的方案中推荐平均 VMAF 最高的一个。
+给定一段 SDR 视频、平均码率上限和最低处理速度，能否用少量画质损失换取更快的编码？[单视频](encode.py)和[批量实验](batch_encode.py)会对同一批实测结果同时给出画质、均衡和速度三种推荐。默认选用均衡策略：在达标候选中，选择与最高 VMAF 相差不超过 0.5 分且编码最快的预设。
 
 当前版本是**基于规则的离线编码评测工具**。无需模型、API 密钥或 GPU。Agent 编排和自动参数搜索尚未接入。
 
@@ -37,20 +37,57 @@ uv run python encode.py "D:\video\BasketballDrive_1920x1080_50.yuv" --width 1920
 | --- | --- |
 | `--kbps` | 必填，视频流平均码率上限，单位 kbps，正整数 |
 | `--min-fps` | 最低处理吞吐量，默认 0，即不限制 |
+| `--strategy` | 主推荐：`quality`、`balanced`（默认）或 `speed` |
+| `--vmaf-tolerance` | 均衡策略允许的最大 VMAF 损失，有限非负数，默认 0.5 分 |
 | `--presets` | 可选，一个或多个 x264 标准预设，按给定顺序评测并去重；例如 `--presets slow medium slow` 实际依次评测 `slow`、`medium`。省略时保持 MAD 规则，选择两个候选 |
 | `--width`、`--height` | 仅 YUV，必填，宽高均为正偶数 |
 | `--fps` | 仅 YUV，必填，源视频帧率，必须大于 0 |
 | `--pix-fmt` | 仅 YUV，默认且仅支持 `yuv420p` |
-| `--frames` | 仅 YUV，取开头指定帧数，范围为 2 至总帧数；省略时最多取约 10 秒 |
+| `--frames` | 仅 YUV / Y4M，取开头指定帧数，范围为 2 至总帧数；省略时最多取约 10 秒 |
 
 YUV 单帧字节数为 `宽 × 高 × 3 / 2`。程序会检查文件大小是否为整帧倍数，但无法据此确认分辨率、色度排列或帧率是否正确。
+
+## 批量 YUV / Y4M 实验
+
+清单使用 CSV，列名为 `sequence,input,width,height,fps,frames`。`.yuv` 记录必须填写 `width`、`height`、`fps`，`.y4m` 记录的这三列留空，由 FFmpeg/ffprobe 读取文件内嵌 metadata；`frames` 可留空，表示沿用约 10 秒默认截取，也可指定从开头使用的帧数。`input` 支持绝对路径或相对于清单所在目录的路径。分析、编码和评测均使用同一段开头帧，报告中的 `content_analysis.frames` 与结果帧数一致。
+
+```csv
+sequence,input,width,height,fps,frames
+BasketballDrive,data/BasketballDrive.yuv,1920,1080,50,100
+akiyo_cif,D:\video_seq\media_xiph.org\akiyo_cif.y4m,,,,
+```
+
+将清单保存为 `runs/sequences.csv`，按实际素材修改路径后运行：
+
+```powershell
+uv run python batch_encode.py --manifest runs/sequences.csv --kbps 1500 3000 --presets veryfast superfast fast --strategy balanced --vmaf-tolerance 0.5 --output-dir runs/experiment-001
+```
+
+批次输出目录必须尚不存在。结果按 `sequence/budget/preset` 分目录，含逐组合 `report.json` 及 `summary.csv`、`summary.json`。MAD 与 SI/TI 每条序列仅分析一次并在各组合报告中复用；推荐仅在同一序列、同一码率的 presets 内比较。
 
 ## 如何选择预设
 
 1. **估计画面变化**：通常以 4 Hz 采样 64×36 灰度图，计算相邻采样帧的平均绝对差（MAD）。切镜和亮度变化也会影响结果。
 2. **生成候选**：固定测试 `veryfast`。若 MAD ≥ 10，再试 `superfast`；否则试 `fast`。这是经验规则，并非全预设搜索。
 3. **实际编码**：使用 `libx264`、`zerolatency` 和 `yuv420p` 输出无音频 MP4。目标码率约为预算的 95%，为短片单遍编码预留余量。
-4. **筛选与排序**：用 FFprobe 读取实际视频流平均码率，将解码重建帧与参考帧对齐，计算 VMAF、PSNR-Y 和 SSIM-Y。仅在码率不超预算且吞吐量达标的候选中按 VMAF 排序。
+4. **筛选**：用 FFprobe 读取实际视频流平均码率，将解码重建帧与参考帧对齐，计算 VMAF、PSNR-Y 和 SSIM-Y。仅保留实际码率不超预算且吞吐量达标的候选（`eligible`）。
+5. **推荐**：对同一组达标候选运行[三种策略](recommend.py)，不重复编码。`--strategy` 只决定哪一种是主推荐。
+
+| 策略 | 决策规则 | 平局时优先 |
+| --- | --- | --- |
+| `quality` | VMAF 最高 | FPS 更高 |
+| `balanced`（默认） | 在最高合格 VMAF 与候选 VMAF 之差 ≤ 容差的范围内，选 FPS 最高者 | VMAF 更高 |
+| `speed` | FPS 最高，不限制画质损失 | VMAF 更高 |
+
+两项指标均相同则按候选输入顺序选择。容差按 VMAF 分数计算，不是百分比；设为 0 时均衡策略与画质策略一致。容差只约束本轮实测结果，不保证重新编码时仍达标。
+
+```powershell
+uv run python encode.py runs/demo.mkv --kbps 1500 --presets veryfast fast slow --strategy quality --vmaf-tolerance 0.25
+```
+
+`report.json` 的 `recommended` 保留主推荐预设名，`strategy` 和 `vmaf_tolerance` 记录本次设置。`recommendations` 按策略列出预设、VMAF、FPS、相对 `quality` 的画质损失 `vmaf_loss` 和速度倍数 `speedup`（候选 FPS / 画质优先 FPS）。例如 1.2 倍表示快 20%，不是整个搜索过程耗时减少 20%。
+
+批量汇总按策略展开为 `balanced_preset`、`balanced_vmaf_loss`、`balanced_speedup` 等列，同一序列与预算的各行共享推荐结果。无达标候选时，主推荐和三种策略结果均为 `null`（CSV 留空）。
 
 ## SI / TI 内容分析
 
