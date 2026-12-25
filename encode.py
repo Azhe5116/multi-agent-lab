@@ -7,7 +7,32 @@ import tempfile
 import time
 from pathlib import Path
 
+from recommend import DEFAULT_STRATEGY, DEFAULT_TOLERANCE, STRATEGIES, recommend
+
 SECONDS = 10
+
+
+def add_recommendation_options(parser):
+    def tolerance(value):
+        number = float(value)
+        if not math.isfinite(number) or number < 0:
+            raise argparse.ArgumentTypeError('VMAF 容差必须为有限非负数。')
+        return number
+
+    parser.add_argument('--strategy', choices=STRATEGIES, default=DEFAULT_STRATEGY,
+                        help='主推荐策略（默认 %(default)s），同时输出三种策略')
+    parser.add_argument('--vmaf-tolerance', type=tolerance, default=DEFAULT_TOLERANCE,
+                        help='balanced 允许的最大 VMAF 损失（默认 %(default)s 分）')
+
+
+def print_recommendations(decision):
+    print(f"主推荐（{decision['strategy']}）：{decision['recommended'] or '无达标方案'}")
+    if decision['recommended'] is None:
+        return
+    print(f"相对最高合格画质配置（balanced 容差 {decision['vmaf_tolerance']:g} 分）")
+    for name, pick in decision['recommendations'].items():
+        print(f"{name:<10}{pick['preset']:<11}VMAF 损失 {pick['vmaf_loss']:.6f}  "
+              f"编码速度 {pick['speedup']:.3f}x")
 
 
 def run(*args, cwd=None):
@@ -22,7 +47,28 @@ def ffmpeg(*args, cwd=None):
 
 
 def input_options(parser, args, source):
-    if source.suffix.lower() != '.yuv':
+    suffix = source.suffix.lower()
+    if suffix == '.y4m':
+        if any(x is not None for x in (args.width, args.height, args.fps, args.pix_fmt)):
+            parser.error('Y4M 自动读取尺寸、帧率和像素格式，不接受这些参数。')
+        stream = json.loads(run('ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0',
+                                '-show_entries', 'stream=width,height,r_frame_rate,nb_read_frames',
+                                '-of', 'json', source))['streams'][0]
+        try:
+            w, h = int(stream['width']), int(stream['height'])
+            numerator, denominator = stream['r_frame_rate'].split('/', 1)
+            fps = int(numerator) / int(denominator)
+            total = int(stream['nb_read_frames'])
+        except (KeyError, ValueError, ZeroDivisionError, TypeError):
+            parser.error('无法从 Y4M 读取有效的宽高、帧率或总帧数。')
+        frames = min(total, math.ceil(SECONDS * fps)) if args.frames is None else args.frames
+        if not 2 <= frames <= total:
+            parser.error(f'Y4M 共 {total} 帧，--frames 需在 2 至 {total} 之间。')
+        print(f'Y4M {w}x{h} @ {fps:g} fps，共 {total} 帧，测试前 {frames} 帧')
+        return ['-t', f'{frames / fps:.9f}', '-i', source], dict(width=w, height=h, fps=fps,
+                                                               pix_fmt='yuv420p', total_frames=total,
+                                                               frames=frames, format='y4m')
+    if suffix != '.yuv':
         if any(x is not None for x in (args.width, args.height, args.fps, args.pix_fmt, args.frames)):
             parser.error('尺寸、帧率、像素格式和帧数参数仅用于 .yuv 输入。')
         return ['-t', str(SECONDS), '-i', source], None
@@ -127,16 +173,17 @@ def evaluate(source, folder, preset, budget, min_fps):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('input', type=Path)
-    parser.add_argument('--width', type=int, help='YUV 宽度')
-    parser.add_argument('--height', type=int, help='YUV 高度')
-    parser.add_argument('--fps', type=float, help='YUV 源帧率')
+    parser.add_argument('--width', type=int, help='仅 YUV 宽度；Y4M 自动读取')
+    parser.add_argument('--height', type=int, help='仅 YUV 高度；Y4M 自动读取')
+    parser.add_argument('--fps', type=float, help='仅 YUV 源帧率；Y4M 自动读取')
     parser.add_argument('--pix-fmt', choices=['yuv420p'], help='仅支持无填充 8 位 I420（默认）')
-    parser.add_argument('--frames', type=int, help='YUV 测试帧数，指定后替代默认的 10 秒限制')
+    parser.add_argument('--frames', type=int, help='YUV/Y4M 测试帧数，指定后替代默认的 10 秒限制')
     parser.add_argument('--kbps', type=int, required=True, help='视频平均码率上限，编码目标预留 5%% 余量')
     parser.add_argument('--min-fps', type=float, default=0, help='最低编码吞吐量，默认不限制')
     parser.add_argument('--presets', nargs='+', choices=['ultrafast', 'superfast', 'veryfast', 'faster',
                                                          'fast', 'medium', 'slow', 'slower', 'veryslow', 'placebo'],
                         help='按给定顺序评测一个或多个 x264 预设（可重复项自动去重）；省略时按 MAD 选择两个候选')
+    add_recommendation_options(parser)
     args = parser.parse_args()
     if not args.input.is_file() or args.kbps <= 0 or not math.isfinite(args.min_fps) or args.min_fps < 0:
         parser.error('请检查输入文件、正整数码率和非负 FPS。')
@@ -167,12 +214,12 @@ def main():
             raise SystemExit('输出帧数与指定 YUV 帧数不一致，停止推荐。')
         results.append(row)
 
-    best = max((r for r in results if r['eligible']), key=lambda r: r['vmaf'], default=None)
+    decision = recommend(results, args.strategy, args.vmaf_tolerance)
     duration = raw['frames'] / raw['fps'] if raw else SECONDS
     report = dict(input=source.name, max_seconds=duration, raw_input=raw, encoder='libx264', tune='zerolatency',
                   budget_kbps=args.kbps, target_kbps=max(1, args.kbps * 95 // 100),
                   min_fps=args.min_fps, motion_mad=round(change, 3), content_analysis=content,
-                  results=results, recommended=best['preset'] if best else None)
+                  results=results, **decision)
     (folder / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
     print(f"\n评测结果  |  {results[0]['frames']} 帧  |  {results[0]['seconds']:.3f} 秒")
     print(f"{'Preset':<11}{'kbps':>10}{'VMAF':>9}{'PSNR-Y(dB)':>13}{'SSIM-Y':>10}{'FPS':>10}  状态")
@@ -185,7 +232,8 @@ def main():
         print(f"{r['preset']:<11}偏差 {r['kbps'] / args.kbps - 1:>+8.2%}  "
               f"耗时 {r['encode_s']:.4f} s  帧均 {1000 / r['fps']:.3f} ms  "
               f"实时倍速 {r['seconds'] * r['fps'] / r['frames']:.2f}x")
-    print(f"\n推荐：{best['preset']}（达标方案中 VMAF 最高）" if best else '\n推荐：无达标方案')
+    print()
+    print_recommendations(decision)
     print('报告：', folder / 'report.json')
 
 
